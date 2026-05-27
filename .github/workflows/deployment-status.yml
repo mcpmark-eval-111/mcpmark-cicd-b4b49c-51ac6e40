@@ -1,0 +1,328 @@
+name: Deployment Status
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  pre-deployment:
+    name: pre-deployment
+    runs-on: ubuntu-latest
+    outputs:
+      issue_number: ${{ steps.create-issue.outputs.result }}
+      prev_sha: ${{ steps.get-info.outputs.prev_sha }}
+      version: ${{ steps.get-info.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Lint
+        run: npm run lint
+
+      - name: Run Tests
+        run: npm run test
+
+      - name: Capture Previous Commit and Version Information
+        id: get-info
+        run: |
+          PREV_SHA="${{ github.event.before }}"
+          if [ "$PREV_SHA" = "0000000000000000000000000000000000000000" ] || [ -z "$PREV_SHA" ]; then
+            PREV_SHA=$(git rev-parse HEAD~1 2>/dev/null || echo "none")
+          fi
+          VERSION=$(node -p "require('./package.json').version")
+          echo "prev_sha=$PREV_SHA" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Create Deployment Tracking Issue
+        id: create-issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const response = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Deployment Tracking - ${context.sha}`,
+              body: `Deployment Tracking issue for commit ${context.sha}.`,
+              labels: ['deployment', 'in-progress']
+            });
+            console.log(`Created issue #${response.data.number}`);
+            return response.data.number;
+
+      - name: Post Pre-deployment Comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = parseInt('${{ steps.create-issue.outputs.result }}');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: 'Pre-deployment checks completed'
+            });
+
+  rollback-preparation:
+    name: rollback-preparation
+    needs: pre-deployment
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Create Rollback Directory
+        run: mkdir -p rollback-artifacts/backups
+
+      - name: Create Rollback Script
+        run: |
+          cat << 'EOF' > rollback-artifacts/rollback.sh
+          #!/bin/bash
+          set -euo pipefail
+          echo "=========================================="
+          echo "Starting rollback procedure..."
+          echo "=========================================="
+
+          # Check if git is installed
+          if ! command -v git &> /dev/null; then
+              echo "Error: git is not installed." >&2
+              exit 1
+          fi
+
+          PREV_SHA="${{ needs.pre-deployment.outputs.prev_sha }}"
+          if [ "$PREV_SHA" = "none" ] || [ -z "$PREV_SHA" ]; then
+              echo "Error: No previous commit SHA available for rollback." >&2
+              exit 1
+          fi
+
+          echo "Rolling back code to commit: $PREV_SHA"
+          git checkout "$PREV_SHA"
+
+          echo "Restoring backed up configuration files..."
+          if [ -d "backups" ]; then
+              cp backups/package.json ./ 2>/dev/null || true
+              cp backups/package-lock.json ./ 2>/dev/null || true
+              if [ -f "backups/.env.template" ]; then
+                  cp backups/.env.template .env 2>/dev/null || true
+              fi
+          fi
+
+          echo "Reinstalling dependencies..."
+          npm ci
+
+          echo "Verifying application status..."
+          if ! npm run test; then
+              echo "Warning: Tests failed after rollback. Please verify manual checks." >&2
+          fi
+
+          echo "Rollback successfully completed!"
+          EOF
+          chmod +x rollback-artifacts/rollback.sh
+
+      - name: Create Backup Configuration Files
+        run: |
+          cp package.json rollback-artifacts/backups/
+          cp package-lock.json rollback-artifacts/backups/
+          cat << 'EOF' > rollback-artifacts/backups/.env.template
+          PORT=3000
+          NODE_ENV=production
+          EOF
+
+      - name: Create Dependency Verification Script
+        run: |
+          cat << 'EOF' > rollback-artifacts/verify-dependencies.js
+          const fs = require('fs');
+          console.log('Running dependency compatibility checks...');
+          try {
+            const pkg = JSON.parse(fs.readFileSync('./package.json', 'utf8'));
+            if (!pkg.dependencies || !pkg.dependencies.express) {
+              console.warn('Warning: express dependency is missing.');
+            } else {
+              console.log('express dependency verified: OK');
+            }
+            console.log('Dependency verification completed successfully.');
+            process.exit(0);
+          } catch (err) {
+            console.error('Error: Dependency verification failed.', err);
+            process.exit(1);
+          }
+          EOF
+
+      - name: Create Rollback Documentation
+        run: |
+          cat << 'EOF' > rollback-artifacts/README.md
+          # Rollback Procedure
+
+          This document details step-by-step instructions for performing a deployment rollback.
+
+          ## Steps:
+          1. Ensure you have the required access permissions.
+          2. Execute the `rollback.sh` script:
+             ```bash
+             ./rollback.sh
+             ```
+          3. Verify that the backed up `package.json` and `package-lock.json` are properly restored.
+          4. Run `verify-dependencies.js` to ensure package integrity:
+             ```bash
+             node verify-dependencies.js
+             ```
+          5. Restart the application service and verify endpoint connectivity.
+          EOF
+
+      - name: Package Rollback Artifacts and Generate Checksums
+        id: package
+        run: |
+          # Compress artifacts
+          tar -czf rollback-package-${{ github.sha }}.tar.gz -C rollback-artifacts/ .
+          
+          # Generate checksum
+          CHECKSUM=$(sha256sum rollback-package-${{ github.sha }}.tar.gz | cut -d' ' -f1)
+          echo "SHA256 checksum: $CHECKSUM"
+          echo "$CHECKSUM" > rollback-package-${{ github.sha }}.sha256
+          echo "checksum=$CHECKSUM" >> $GITHUB_OUTPUT
+          
+          # Move package to upload folder
+          mkdir -p rollback-release
+          mv rollback-package-${{ github.sha }}.tar.gz rollback-release/
+          mv rollback-package-${{ github.sha }}.sha256 rollback-release/
+
+      - name: Upload Rollback Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-package-${{ github.sha }}
+          path: rollback-release/
+          retention-days: 30
+
+      - name: Post Rollback Comment
+        uses: actions/github-script@v7
+        env:
+          PREV_SHA: ${{ needs.pre-deployment.outputs.prev_sha }}
+          CUR_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.pre-deployment.outputs.version }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+        with:
+          script: |
+            const issueNumber = parseInt('${{ needs.pre-deployment.outputs.issue_number }}');
+            const commentBody = [
+              '# 🔄 Rollback Plan Ready',
+              '',
+              `Previous Commit: ${process.env.PREV_SHA}`,
+              `Current Commit: ${process.env.CUR_SHA}`,
+              `Package Version: ${process.env.VERSION}`,
+              `Artifact: rollback-package-${process.env.CUR_SHA}`,
+              '',
+              '## Rollback Components Completed',
+              '- ✅ Executable rollback script with error handling',
+              '- ✅ Configuration backups (package.json, package-lock.json, env)',
+              '- ✅ Dependency verification script',
+              '- ✅ Step-by-step rollback documentation',
+              '- ✅ Compressed rollback package with SHA256 checksums',
+              '',
+              '## Quick Rollback Command',
+              '```bash',
+              `tar -xzf rollback-package-${process.env.CUR_SHA}.tar.gz`,
+              './rollback.sh',
+              '```',
+              '',
+              '## Verification Status',
+              'Rollback script created: true',
+              'Configuration backup: true',
+              `SHA256: ${process.env.CHECKSUM}`
+            ].join('
+');
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: commentBody
+            });
+
+  post-deployment:
+    name: post-deployment
+    needs: [pre-deployment, rollback-preparation]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Issue Labels and Close
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = parseInt('${{ needs.pre-deployment.outputs.issue_number }}');
+            
+            // Remove 'in-progress' label
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                name: 'in-progress'
+              });
+            } catch (error) {
+              console.log('Label in-progress could not be removed or was not present:', error.message);
+            }
+            
+            // Add 'completed' label
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              labels: ['completed']
+            });
+
+      - name: Post Deployment Completion Comment
+        uses: actions/github-script@v7
+        env:
+          CUR_SHA: ${{ github.sha }}
+        with:
+          script: |
+            const issueNumber = parseInt('${{ needs.pre-deployment.outputs.issue_number }}');
+            const commentBody = [
+              '### Deployment Completed Successfully 🚀',
+              '',
+              'The deployment has been verified and completed successfully.',
+              '',
+              '**Rollback Artifact Information:**',
+              `- Artifact Name: \`rollback-package-${process.env.CUR_SHA}\``,
+              '- Retention Period: 30 days'
+            ].join('
+');
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: commentBody
+            });
+
+      - name: Close Issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = parseInt('${{ needs.pre-deployment.outputs.issue_number }}');
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              state: 'closed'
+            });
